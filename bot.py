@@ -56,7 +56,18 @@ def request(url, data, opener=None):
         retry = error.headers.get("Retry-After")
         if error.code == 429:
             time.sleep(min(int(retry or 30), 300))
-        raise APIError(f"HTTP {error.code}") from None
+        description = ""
+        try:
+            description = str(json.load(error).get("description", ""))[:300]
+        except (ValueError, OSError):
+            pass
+        for key in ("access_token", "token"):
+            if data.get(key):
+                description = description.replace(str(data[key]), "[redacted]")
+        if "/bot" in url:
+            token = url.split("/bot", 1)[1].split("/", 1)[0]
+            description = description.replace(token, "[redacted]")
+        raise APIError(f"HTTP {error.code}" + (f": {description}" if description else "")) from None
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
         raise APIError("Ошибка сети или некорректный ответ API") from None
 
@@ -85,7 +96,9 @@ class Client:
         result = request(f"https://api.vk.com/method/{method}", {
             **params, "access_token": self.config["vk_token"], "v": "5.199"}, opener=self.vk_opener)
         if "error" in result:
-            raise APIError(f"VK: код {result['error']['error_code']}")
+            error = result["error"]
+            description = str(error.get("error_msg", ""))[:300].replace(self.config["vk_token"], "[redacted]")
+            raise APIError(f"VK: код {error['error_code']}: {description}")
         return result["response"]
 
     def tg(self, method, **params):
