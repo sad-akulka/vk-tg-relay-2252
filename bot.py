@@ -351,7 +351,7 @@ def main():
         client.tg("getChat", chat_id=config["chat_id"])
         for route in active_routes(config):
             client.vk("wall.get", domain=route["source"], _route=route, count=1)
-        print("Telegram и обе стены VK доступны. Права на отправку в темы проверяются при доставке.")
+        print("Telegram и включённые источники VK доступны. Права на отправку в темы проверяются при доставке.")
         return
     relay = Relay(config, args.config.parent / "state.sqlite3", client)
     stopped = False
