@@ -8,7 +8,7 @@ import sqlite3
 import json
 import os
 from pathlib import Path
-from bot import setup
+from bot import setup, vk_login
 import urllib.request
 
 
@@ -116,6 +116,34 @@ class Tests(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             with self.assertRaises(SystemExit):
                 setup(path)
+
+    @patch("bot.request", return_value={"access_token": "user-token", "expires_in": 86400})
+    @patch("bot.Client.vk", return_value={"items": []})
+    @patch("bot.getpass.getpass", return_value="https://oauth.vk.ru/blank.html#code=test-code")
+    def test_server_login_preserves_public_route_and_state(self, hidden, vk, request):
+        config = copy.deepcopy(DEFAULT)
+        config.update(vk_token="service-token", vk_app_id="123", vk_app_secret="app-secret")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            vk_login(config, path)
+            result = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(result["vk_token"], "service-token")
+            self.assertNotIn("vk_token", result["routes"][0])
+            self.assertEqual(result["routes"][1]["vk_token"], "user-token")
+            self.assertGreater(result["routes"][1]["vk_token_expires_at"], 0)
+            self.assertEqual(request.call_args.args[1]["code"], "test-code")
+            self.assertEqual(vk.call_args.kwargs["_token"], "user-token")
+            self.assertFalse(path.with_suffix(".json.pending").exists())
+
+    @patch("bot.request", return_value={"response": {"items": []}})
+    def test_route_token_override(self, request):
+        config = {**DEFAULT, "vk_token": "service-token"}
+        client = Client(config)
+        client.vk("wall.get", domain="closed", _token="user-token")
+        self.assertEqual(request.call_args.args[1]["access_token"], "user-token")
+        client.vk("wall.get", domain="public")
+        self.assertEqual(request.call_args.args[1]["access_token"], "service-token")
 
     def test_filter(self):
         route = DEFAULT["routes"][0]
