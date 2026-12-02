@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 from vkid import VKIDError, route_token, save_private_json
+from browser_source import BrowserAuthRequired, BrowserSourceError, Notifier, wall_snapshot
 
 LOG = logging.getLogger("vk-relay")
 ROOT = Path(__file__).resolve().parent
@@ -161,6 +162,12 @@ def render(post, source):
     return chunks
 
 
+def wall_page(client, route, count=100, offset=0):
+    if route.get("backend") == "browser":
+        return wall_snapshot(route, count=count, offset=offset)
+    return client.vk("wall.get", domain=route["source"], _route=route, count=count, offset=offset, filter="all")
+
+
 class Relay:
     def __init__(self, config, db_path, client=None):
         self.config = config
@@ -175,7 +182,7 @@ class Relay:
         last = row[0] if row else None
         posts, offset = {}, 0
         while True:
-            page = self.client.vk("wall.get", domain=route["source"], _route=route, count=100, offset=offset, filter="all")
+            page = wall_page(self.client, route, offset=offset)
             items = page["items"]
             for post in items:
                 if last is None or post["id"] > last:
@@ -211,8 +218,7 @@ class Relay:
 def latest_matching(client, route, max_pages=100):
     candidate = None
     for page_number in range(max_pages):
-        page = client.vk("wall.get", domain=route["source"], _route=route, count=100,
-                         offset=page_number * 100, filter="all")
+        page = wall_page(client, route, offset=page_number * 100)
         items = page["items"]
         for post in items:
             if matches(post, route) and (candidate is None or post["id"] > candidate["id"]):
@@ -346,10 +352,11 @@ def main():
         client.tg("getMe")
         client.tg("getChat", chat_id=config["chat_id"])
         for route in config["routes"]:
-            client.vk("wall.get", domain=route["source"], _route=route, count=1)
+            wall_page(client, route, count=1)
         print("Telegram и обе стены VK доступны. Права на отправку в темы проверяются при доставке.")
         return
     relay = Relay(config, args.config.parent / "state.sqlite3", client)
+    notifier = Notifier(config, relay.db, client)
     stopped = False
     def stop(*_):
         nonlocal stopped
@@ -364,7 +371,14 @@ def main():
                 continue
             try:
                 relay.poll(route)
-            except APIError as error:
+                notifier.update(route["source"], False)
+            except BrowserAuthRequired as error:
+                LOG.error("%s: %s", route["source"], error)
+                try:
+                    notifier.update(route["source"], True)
+                except APIError as notification_error:
+                    LOG.error("Не удалось отправить уведомление: %s", notification_error)
+            except (APIError, BrowserSourceError) as error:
                 LOG.error("%s: %s; повтор при следующем опросе", route["source"], error)
             next_poll[key] = time.monotonic() + max(
                 config.get("poll_seconds", 60), route.get("poll_seconds", config.get("poll_seconds", 60)))
@@ -380,5 +394,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except APIError as error:
+    except (APIError, BrowserSourceError) as error:
         raise SystemExit(str(error)) from None
