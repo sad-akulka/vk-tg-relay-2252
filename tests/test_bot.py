@@ -5,6 +5,10 @@ from unittest.mock import patch
 
 from bot import APIError, DEFAULT, Relay, Client, SourceHTTPSHandler, latest_matching, test_send, matches, render
 import sqlite3
+import json
+import os
+from pathlib import Path
+from bot import setup
 import urllib.request
 
 
@@ -98,6 +102,20 @@ class Tests(unittest.TestCase):
             fake.tg = original
             test_send(DEFAULT, fake, path)
             self.assertEqual([x["message_thread_id"] for x in fake.sent], [894, 916])
+
+    @patch("builtins.input", return_value="127.0.0.2")
+    @patch("bot.getpass.getpass", side_effect=["test-telegram", "test-vk"])
+    def test_setup_creates_private_config_without_overwrite(self, passwords, answer):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            setup(path)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["vk_source_ip"], "127.0.0.2")
+            self.assertEqual(saved["vk_token"], "test-vk")
+            if os.name == "posix":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(SystemExit):
+                setup(path)
 
     def test_filter(self):
         route = DEFAULT["routes"][0]

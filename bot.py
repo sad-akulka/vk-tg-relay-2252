@@ -245,7 +245,7 @@ def setup(path):
         raise SystemExit("Проверьте адрес IP или HTTP/HTTPS-прокси с портом") from None
     if not config["telegram_token"] or not config["vk_token"]:
         raise SystemExit("Оба токена обязательны")
-    with path.open("x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
+    with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
         json.dump(config, file, ensure_ascii=False, indent=2)
     print(f"Настройки сохранены: {path}")
 
