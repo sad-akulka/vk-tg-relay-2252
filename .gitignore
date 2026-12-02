@@ -6,3 +6,5 @@ __pycache__/
 *.log
 config.json.pending
 .vk-user-auth.json
+config.json.lock
+config.json.*.pending

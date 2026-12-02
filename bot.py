@@ -16,6 +16,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from vkid import VKIDError, route_token, save_private_json
+
 LOG = logging.getLogger("vk-relay")
 ROOT = Path(__file__).resolve().parent
 DEFAULT = {
@@ -61,7 +63,7 @@ def request(url, data, opener=None):
             description = str(json.load(error).get("description", ""))[:300]
         except (ValueError, OSError):
             pass
-        for key in ("access_token", "token"):
+        for key in ("access_token", "token", "refresh_token", "client_secret", "code", "code_verifier"):
             if data.get(key):
                 description = description.replace(str(data[key]), "[redacted]")
         if "/bot" in url:
@@ -73,8 +75,9 @@ def request(url, data, opener=None):
 
 
 class Client:
-    def __init__(self, config):
+    def __init__(self, config, config_path=None):
         self.config = config
+        self.config_path = config_path
         source = config.get("vk_source_ip", "").strip()
         proxy = config.get("vk_proxy_url", "").strip()
         if source and proxy:
@@ -92,7 +95,12 @@ class Client:
         else:
             self.vk_opener = None
 
-    def vk(self, method, *, _token=None, **params):
+    def vk(self, method, *, _token=None, _route=None, **params):
+        if _route is not None and _token is None:
+            try:
+                _token = route_token(_route, self.config_path, request, self.vk_opener)
+            except (VKIDError, OSError, ValueError, KeyError) as error:
+                raise APIError("Ошибка обновления или сохранения VK ID; проверьте доступ и конфигурацию") from None
         token = _token or self.config["vk_token"]
         result = request(f"https://api.vk.com/method/{method}", {
             **params, "access_token": token, "v": "5.199"}, opener=self.vk_opener)
@@ -167,7 +175,7 @@ class Relay:
         last = row[0] if row else None
         posts, offset = {}, 0
         while True:
-            page = self.client.vk("wall.get", domain=route["source"], _token=route.get("vk_token"), count=100, offset=offset, filter="all")
+            page = self.client.vk("wall.get", domain=route["source"], _route=route, count=100, offset=offset, filter="all")
             items = page["items"]
             for post in items:
                 if last is None or post["id"] > last:
@@ -203,7 +211,7 @@ class Relay:
 def latest_matching(client, route, max_pages=100):
     candidate = None
     for page_number in range(max_pages):
-        page = client.vk("wall.get", domain=route["source"], _token=route.get("vk_token"), count=100,
+        page = client.vk("wall.get", domain=route["source"], _route=route, count=100,
                          offset=page_number * 100, filter="all")
         items = page["items"]
         for post in items:
@@ -291,15 +299,11 @@ def vk_login(config, path):
         raise SystemExit("Маршрут для пользовательского токена не найден")
     client.vk("wall.get", domain=source, count=1, _token=token)
     route["vk_token"] = token
+    route.pop("vkid", None)
     lifetime = int(result.get("expires_in", 0))
     route["vk_token_expires_at"] = int(time.time()) + lifetime if lifetime else None
     config["vk_app_id"], config["vk_app_secret"] = app_id, secret
-    # Replace atomically and retain private permissions, including existing state.
-    pending = path.with_suffix(".json.pending")
-    with open(pending, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as file:
-        os.chmod(pending, 0o600)
-        json.dump(config, file, ensure_ascii=False, indent=2)
-    os.replace(pending, path)
+    save_private_json(path, config)
     print(f"Токен для {source} проверен и сохранён. Срок: {lifetime} секунд (0 — без указанного срока). Перезапустите службу.")
 
 
@@ -329,7 +333,7 @@ def main():
     if args.vk_source_ip is not None:
         config["vk_source_ip"] = args.vk_source_ip
     try:
-        client = Client(config)
+        client = Client(config, args.config)
     except ValueError:
         raise SystemExit("Проверьте vk_source_ip / vk_proxy_url: допустим IP или HTTP/HTTPS-прокси с портом, одновременно задавать нельзя") from None
     if args.vk_login:
@@ -342,7 +346,7 @@ def main():
         client.tg("getMe")
         client.tg("getChat", chat_id=config["chat_id"])
         for route in config["routes"]:
-            client.vk("wall.get", domain=route["source"], _token=route.get("vk_token"), count=1)
+            client.vk("wall.get", domain=route["source"], _route=route, count=1)
         print("Telegram и обе стены VK доступны. Права на отправку в темы проверяются при доставке.")
         return
     relay = Relay(config, args.config.parent / "state.sqlite3", client)
