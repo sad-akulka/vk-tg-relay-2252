@@ -17,10 +17,10 @@
 
 ## Установка одной командой · Ubuntu/Debian
 
-После публикации репозитория замените `OWNER/REPO` в команде на его адрес:
+Запустите на сервере:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh -o /tmp/vk-relay-install.sh && sudo bash /tmp/vk-relay-install.sh https://github.com/OWNER/REPO.git
+curl -fsSL https://raw.githubusercontent.com/sad-akulka/vk-tg-relay-2252/main/install.sh -o /tmp/vk-relay-install.sh && sudo bash /tmp/vk-relay-install.sh https://github.com/sad-akulka/vk-tg-relay-2252.git
 ```
 
 Скрипт установит Python и Git, скачает бота, запросит два токена без отображения ввода, проверит API и включит автозапуск через systemd. По умолчанию каталог — `/root/vk-tg-relay`. Нужен постоянно работающий сервер с доступом к VK и Telegram.
