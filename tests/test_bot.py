@@ -3,7 +3,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from bot import APIError, DEFAULT, Relay, matches, render
+from bot import APIError, DEFAULT, Relay, Client, SourceHTTPSHandler, latest_matching, test_send, matches, render
+import sqlite3
+import urllib.request
 
 
 class Fake:
@@ -26,6 +28,77 @@ def post(n, text="test"):
 
 
 class Tests(unittest.TestCase):
+    def test_source_connection_binding(self):
+        handler = SourceHTTPSHandler("127.0.0.2")
+        with patch.object(handler, "do_open") as opening, patch("bot.http.client.HTTPSConnection") as connection:
+            handler.https_open(urllib.request.Request("https://api.vk.com"))
+            factory = opening.call_args.args[0]
+            factory("api.vk.com", timeout=40)
+            self.assertEqual(connection.call_args.kwargs["source_address"], ("127.0.0.2", 0))
+            self.assertIn("context", opening.call_args.kwargs)
+
+    @patch("bot.request")
+    def test_vk_transport_does_not_change_telegram(self, request):
+        for network in ({"vk_source_ip": "127.0.0.2"}, {"vk_proxy_url": "http://127.0.0.1:8080"}):
+            config = {**DEFAULT, **network}
+            client = Client(config)
+            request.return_value = {"response": {"items": []}}
+            client.vk("wall.get", domain="test")
+            self.assertIs(request.call_args.kwargs["opener"], client.vk_opener)
+            request.return_value = {"ok": True, "result": {}}
+            client.tg("getMe")
+            self.assertNotIn("opener", request.call_args.kwargs)
+        for network in ({"vk_source_ip": "bad"}, {"vk_proxy_url": "socks5://host:123"},
+                        {"vk_source_ip": "127.0.0.2", "vk_proxy_url": "http://host:123"}):
+            with self.assertRaises(ValueError):
+                Client({**DEFAULT, **network})
+
+    @patch("bot.time.sleep")
+    def test_latest_skips_old_pin_and_searches_history(self, sleep):
+        fake = Fake()
+        pinned = {**post(1, "#отмена_занятий 2252"), "is_pinned": 1}
+        fake.posts = [pinned] + [post(i) for i in range(150, 1, -1)]
+        fake.posts[-1] = post(2, "#отмена_занятий 2252")
+        self.assertEqual(latest_matching(fake, DEFAULT["routes"][0])["id"], 2)
+        fake.posts = [post(5, "irrelevant")]
+        with self.assertRaises(APIError):
+            latest_matching(fake, DEFAULT["routes"][0])
+
+    @patch("bot.time.sleep")
+    def test_test_send_both_topics_preserves_cursor_and_deduplicates(self, sleep):
+        fake = Fake()
+        fake.posts = [post(10, "#отмена_занятий 2252")]
+        with tempfile.TemporaryDirectory() as directory:
+            path = directory + "/state.db"
+            relay = Relay(DEFAULT, path, fake)
+            relay.save_cursor("existing", 7)
+            relay.db.close()
+            test_send(DEFAULT, fake, path)
+            test_send(DEFAULT, fake, path)
+            self.assertEqual([x["message_thread_id"] for x in fake.sent], [894, 916])
+            self.assertTrue(all("ТЕСТ" in x["text"] for x in fake.sent))
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT last_id FROM cursors").fetchall(), [(7,)])
+            db.close()
+
+    @patch("bot.time.sleep")
+    def test_test_send_resumes_after_partial_failure(self, sleep):
+        fake = Fake()
+        fake.posts = [post(10, "#отмена_занятий 2252")]
+        original = fake.tg
+        def fail_second(method, **params):
+            if fake.sent:
+                raise APIError("failure")
+            return original(method, **params)
+        with tempfile.TemporaryDirectory() as directory:
+            path = directory + "/state.db"
+            fake.tg = fail_second
+            with self.assertRaises(APIError):
+                test_send(DEFAULT, fake, path)
+            fake.tg = original
+            test_send(DEFAULT, fake, path)
+            self.assertEqual([x["message_thread_id"] for x in fake.sent], [894, 916])
+
     def test_filter(self):
         route = DEFAULT["routes"][0]
         self.assertTrue(matches(post(1, "#отмена_занятий@official_isau Группы 2251 и 2252!"), route))

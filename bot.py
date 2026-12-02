@@ -1,6 +1,9 @@
 """VK wall → Telegram forum relay. Python 3.11+, no dependencies."""
 import argparse
+from contextlib import closing
 import getpass
+import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -17,7 +20,7 @@ LOG = logging.getLogger("vk-relay")
 ROOT = Path(__file__).resolve().parent
 DEFAULT = {
     "vk_token": "", "telegram_token": "", "chat_id": -1002696193598,
-    "poll_seconds": 60,
+    "poll_seconds": 60, "vk_source_ip": "", "vk_proxy_url": "",
     "routes": [
         {"source": "official_isau", "topic_id": 894, "group": "2252",
          "hashtag": "отмена_занятий"},
@@ -30,10 +33,23 @@ class APIError(Exception):
     pass
 
 
-def request(url, data):
+class SourceHTTPSHandler(urllib.request.HTTPSHandler):
+    """Bind only VK HTTPS connections to the selected local address."""
+    def __init__(self, source_ip):
+        super().__init__()
+        self.source_ip = str(ipaddress.ip_address(source_ip))
+
+    def https_open(self, req):
+        def connection(host, **kwargs):
+            return http.client.HTTPSConnection(
+                host, source_address=(self.source_ip, 0), **kwargs)
+        return self.do_open(connection, req, context=self._context)
+
+
+def request(url, data, opener=None):
     req = urllib.request.Request(url, urllib.parse.urlencode(data).encode())
     try:
-        with urllib.request.urlopen(req, timeout=40) as response:
+        with (opener.open(req, timeout=40) if opener else urllib.request.urlopen(req, timeout=40)) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         # Never log URLs: Telegram embeds the credential in the path.
@@ -48,10 +64,26 @@ def request(url, data):
 class Client:
     def __init__(self, config):
         self.config = config
+        source = config.get("vk_source_ip", "").strip()
+        proxy = config.get("vk_proxy_url", "").strip()
+        if source and proxy:
+            raise ValueError("Выберите IP или прокси")
+        if proxy:
+            parsed = urllib.parse.urlsplit(proxy)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or not parsed.port:
+                raise ValueError("Прокси должен иметь вид http(s)://host:port")
+            self.vk_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"https": proxy}))
+        elif source:
+            # Connect directly when explicitly binding to a local interface.
+            self.vk_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), SourceHTTPSHandler(source))
+        else:
+            self.vk_opener = None
 
     def vk(self, method, **params):
         result = request(f"https://api.vk.com/method/{method}", {
-            **params, "access_token": self.config["vk_token"], "v": "5.199"})
+            **params, "access_token": self.config["vk_token"], "v": "5.199"}, opener=self.vk_opener)
         if "error" in result:
             raise APIError(f"VK: код {result['error']['error_code']}")
         return result["response"]
@@ -154,12 +186,63 @@ class Relay:
             self.db.execute("DELETE FROM parts WHERE route=? AND post<=?", (key, post_id))
 
 
+def latest_matching(client, route, max_pages=100):
+    candidate = None
+    for page_number in range(max_pages):
+        page = client.vk("wall.get", domain=route["source"], count=100,
+                         offset=page_number * 100, filter="all")
+        items = page["items"]
+        for post in items:
+            if matches(post, route) and (candidate is None or post["id"] > candidate["id"]):
+                candidate = post
+        normal = [p for p in items if not p.get("is_pinned")]
+        if candidate and normal and min(p["id"] for p in normal) <= candidate["id"]:
+            return candidate
+        if not items or (page_number + 1) * 100 >= page["count"]:
+            if candidate:
+                return candidate
+            raise APIError(f"{route['source']}: подходящих записей нет")
+        time.sleep(0.4)
+    raise APIError(f"{route['source']}: подходящая запись не найдена в пределах {max_pages * 100} постов")
+
+
+def test_send(config, client, db_path):
+    # Read both walls before sending anything. Keep regular cursors untouched.
+    selected = [(route, latest_matching(client, route)) for route in config["routes"]]
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS test_parts (route TEXT, post INTEGER, part INTEGER, PRIMARY KEY(route, post, part))")
+        for route, post in selected:
+            key = json.dumps([route["source"], config["chat_id"], route["topic_id"]])
+            for index, chunk in enumerate(render(post, route["source"] + " · ТЕСТ")):
+                if db.execute("SELECT 1 FROM test_parts WHERE route=? AND post=? AND part=?", (key, post["id"], index)).fetchone():
+                    LOG.info("Тест в теме %s: часть %s уже доставлена", route["topic_id"], index + 1)
+                    continue
+                result = client.tg("sendMessage", chat_id=config["chat_id"],
+                                   message_thread_id=route["topic_id"], text=chunk)
+                db.execute("INSERT INTO test_parts VALUES (?, ?, ?)", (key, post["id"], index))
+                db.commit()
+                LOG.info("Тест в теме %s: VK %s, Telegram %s", route["topic_id"], post["id"], (result or {}).get("message_id", "?"))
+                time.sleep(1)
+
+
 def setup(path):
     config = json.loads(json.dumps(DEFAULT))
     if path.exists():
         raise SystemExit("Конфигурация уже существует. Отредактируйте её вручную.")
     config["telegram_token"] = getpass.getpass("Токен Telegram от @BotFather: ").strip()
     config["vk_token"] = getpass.getpass("Токен VK (пользовательский или сервисный): ").strip()
+    config["vk_source_ip"] = input("Локальный исходящий IP для VK (Enter — автоматически): ").strip()
+    if config["vk_source_ip"]:
+        try:
+            ipaddress.ip_address(config["vk_source_ip"])
+        except ValueError:
+            raise SystemExit("Неверный IP-адрес") from None
+    if not config["vk_source_ip"]:
+        config["vk_proxy_url"] = getpass.getpass("Прокси для VK http(s)://[user:pass@]host:port (Enter — без прокси): ").strip()
+    try:
+        Client(config)
+    except ValueError:
+        raise SystemExit("Проверьте адрес IP или HTTP/HTTPS-прокси с портом") from None
     if not config["telegram_token"] or not config["vk_token"]:
         raise SystemExit("Оба токена обязательны")
     with path.open("x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
@@ -173,7 +256,11 @@ def main():
     parser.add_argument("--setup", action="store_true")
     parser.add_argument("--check", action="store_true", help="Проверить API без отправки сообщений")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--vk-source-ip", help="Локальный IP для VK, переопределяет config.json")
+    parser.add_argument("--test-send", action="store_true", help="Отправить последнюю подходящую запись в каждую тему")
     args = parser.parse_args()
+    if sum((args.setup, args.check, args.once, args.test_send)) > 1:
+        parser.error("Выберите один режим: --setup, --check, --once или --test-send")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.setup:
         setup(args.config)
@@ -185,7 +272,15 @@ def main():
         raise SystemExit("Заполните оба токена")
     if config.get("poll_seconds", 60) < 10:
         raise SystemExit("poll_seconds должен быть не меньше 10")
-    client = Client(config)
+    if args.vk_source_ip is not None:
+        config["vk_source_ip"] = args.vk_source_ip
+    try:
+        client = Client(config)
+    except ValueError:
+        raise SystemExit("Проверьте vk_source_ip / vk_proxy_url: допустим IP или HTTP/HTTPS-прокси с портом, одновременно задавать нельзя") from None
+    if args.test_send:
+        test_send(config, client, args.config.parent / "state.sqlite3")
+        return
     if args.check:
         client.tg("getMe")
         client.tg("getChat", chat_id=config["chat_id"])
