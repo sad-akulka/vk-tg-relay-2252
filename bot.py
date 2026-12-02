@@ -356,12 +356,18 @@ def main():
         stopped = True
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    next_poll = {}
     while not stopped:
         for route in config["routes"]:
+            key = (route["source"], route["topic_id"])
+            if not args.once and time.monotonic() < next_poll.get(key, 0):
+                continue
             try:
                 relay.poll(route)
             except APIError as error:
                 LOG.error("%s: %s; повтор при следующем опросе", route["source"], error)
+            next_poll[key] = time.monotonic() + max(
+                config.get("poll_seconds", 60), route.get("poll_seconds", config.get("poll_seconds", 60)))
         if args.once:
             break
         for _ in range(config.get("poll_seconds", 60)):
