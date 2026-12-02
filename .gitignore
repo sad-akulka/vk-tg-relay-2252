@@ -8,5 +8,3 @@ config.json.pending
 .vk-user-auth.json
 config.json.lock
 config.json.*.pending
-browser-profile/
-browser-state.json

@@ -32,6 +32,10 @@ def post(n, text="test"):
 
 
 class Tests(unittest.TestCase):
+    def setUp(self):
+        self.config = copy.deepcopy(DEFAULT)
+        self.config["routes"][1]["enabled"] = True
+
     def test_source_connection_binding(self):
         handler = SourceHTTPSHandler("127.0.0.2")
         with patch.object(handler, "do_open") as opening, patch("bot.http.client.HTTPSConnection") as connection:
@@ -77,8 +81,8 @@ class Tests(unittest.TestCase):
             relay = Relay(DEFAULT, path, fake)
             relay.save_cursor("existing", 7)
             relay.db.close()
-            test_send(DEFAULT, fake, path)
-            test_send(DEFAULT, fake, path)
+            test_send(self.config, fake, path)
+            test_send(self.config, fake, path)
             self.assertEqual([x["message_thread_id"] for x in fake.sent], [894, 916])
             self.assertTrue(all("ТЕСТ" in x["text"] for x in fake.sent))
             with sqlite3.connect(path) as db:
@@ -98,9 +102,9 @@ class Tests(unittest.TestCase):
             path = directory + "/state.db"
             fake.tg = fail_second
             with self.assertRaises(APIError):
-                test_send(DEFAULT, fake, path)
+                test_send(self.config, fake, path)
             fake.tg = original
-            test_send(DEFAULT, fake, path)
+            test_send(self.config, fake, path)
             self.assertEqual([x["message_thread_id"] for x in fake.sent], [894, 916])
 
     @patch("builtins.input", return_value="127.0.0.2")
@@ -144,6 +148,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(request.call_args.args[1]["access_token"], "user-token")
         client.vk("wall.get", domain="public")
         self.assertEqual(request.call_args.args[1]["access_token"], "service-token")
+
+    @patch("bot.time.sleep")
+    def test_disabled_source_is_not_read_or_sent(self, sleep):
+        fake = Fake()
+        fake.posts = [post(10, "#отмена_занятий 2252")]
+        with tempfile.TemporaryDirectory() as directory:
+            test_send(DEFAULT, fake, directory + "/state.db")
+            self.assertEqual([x["message_thread_id"] for x in fake.sent], [894])
 
     def test_filter(self):
         route = DEFAULT["routes"][0]
